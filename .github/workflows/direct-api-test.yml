@@ -1,0 +1,32 @@
+name: Direct MultiTransfer API test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quote-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Request quote directly from API
+        run: python fetch_multitransfer_quote.py
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: multitransfer-api-diagnostics
+          path: output/quote-diagnostics.json
+          if-no-files-found: warn
+          retention-days: 7
