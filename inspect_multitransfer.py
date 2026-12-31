@@ -7,10 +7,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 
 URL = "https://multitransfer.ru/transfer/azerbaijan?mtEntry=populyarnye_strany"
 OUTPUT_DIR = Path("output")
+AMOUNT_TO_SEND = "1000"
 
 INSPECT_SCRIPT = r"""() => {
   const isVisible = (el) => {
@@ -18,12 +19,12 @@ INSPECT_SCRIPT = r"""() => {
     const s = getComputedStyle(el);
     return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
   };
-  const clean = (value, limit = 240) => (value || '').replace(/\s+/g, ' ').trim().slice(0, limit);
+  const clean = (value, limit = 500) => (value || '').replace(/\s+/g, ' ').trim().slice(0, limit);
   const attrs = (el) => {
     const out = {};
-    for (const name of ['id', 'name', 'type', 'placeholder', 'aria-label', 'role', 'inputmode', 'autocomplete', 'class']) {
+    for (const name of ['id', 'name', 'type', 'placeholder', 'aria-label', 'role', 'inputmode', 'autocomplete', 'class', 'readonly', 'disabled']) {
       const value = el.getAttribute(name);
-      if (value) out[name] = value.slice(0, 300);
+      if (value !== null) out[name] = value.slice(0, 300);
     }
     for (const name of el.getAttributeNames()) {
       if (name.startsWith('data-testid') || name.startsWith('data-name') || name.startsWith('data-cy')) {
@@ -36,12 +37,7 @@ INSPECT_SCRIPT = r"""() => {
     const result = [];
     let node = el;
     for (let level = 0; node && level < 5; level++, node = node.parentElement) {
-      result.push({
-        level,
-        tag: node.tagName.toLowerCase(),
-        attrs: attrs(node),
-        text: clean(node.innerText, 220)
-      });
+      result.push({ level, tag: node.tagName.toLowerCase(), attrs: attrs(node), text: clean(node.innerText, 220) });
     }
     return result;
   };
@@ -50,43 +46,34 @@ INSPECT_SCRIPT = r"""() => {
     .map((el, index) => {
       const labels = el.labels ? [...el.labels].map(x => clean(x.innerText, 120)) : [];
       let value = '';
-      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
-        value = el.value || '';
-      }
-      return {
-        index,
-        tag: el.tagName.toLowerCase(),
-        attrs: attrs(el),
-        labels,
-        value: clean(value, 100),
-        parentChain: chain(el)
-      };
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) value = el.value || '';
+      return { index, tag: el.tagName.toLowerCase(), attrs: attrs(el), labels, value: clean(value, 100), parentChain: chain(el) };
     });
-  const controls = [...document.querySelectorAll('button, [role="button"], [role="radio"], [role="option"], label')]
+  const controls = [...document.querySelectorAll('button, [role="button"], [role="radio"], [role="option"], label, input[type="radio"], input[type="checkbox"]')]
     .filter(isVisible)
     .map((el, index) => ({
       index,
       tag: el.tagName.toLowerCase(),
       attrs: attrs(el),
-      text: clean(el.innerText || el.getAttribute('aria-label'), 180),
-      checked: el.getAttribute('aria-checked'),
+      text: clean(el.innerText || el.getAttribute('aria-label') || el.getAttribute('value'), 180),
+      checked: el.getAttribute('aria-checked') ?? (('checked' in el) ? String(el.checked) : null),
       selected: el.getAttribute('aria-selected')
     }))
-    .filter(x => x.text || x.attrs['aria-label']);
-  const bodyText = clean(document.body ? document.body.innerText : '', 7000);
+    .filter(x => x.text || x.attrs['aria-label'] || x.attrs['data-testid']);
   return {
     title: document.title,
     readyState: document.readyState,
     language: document.documentElement.lang || '',
     fields,
     controls,
-    bodyText
+    bodyText: clean(document.body ? document.body.innerText : '', 9000)
   };
 }"""
 
 
 def safe_url(url: str) -> str:
     parts = urlsplit(url)
+    # Query parameters can contain session identifiers. Keep only the origin and path.
     return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
 
 
@@ -94,6 +81,8 @@ async def main() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     console_errors: list[str] = []
     failed_requests: list[str] = []
+    http_errors: list[dict] = []
+    response_tasks: set[asyncio.Task] = set()
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -104,43 +93,112 @@ async def main() -> None:
             color_scheme="dark",
         )
         page = await context.new_page()
+
         page.on("console", lambda msg: console_errors.append(msg.text[:500]) if msg.type == "error" else None)
         page.on("pageerror", lambda exc: console_errors.append(str(exc)[:500]))
-        page.on("requestfailed", lambda req: failed_requests.append(f"{req.method} {safe_url(req.url)}: {req.failure}"))
+        page.on("requestfailed", lambda req: failed_requests.append(
+            f"{req.method} {safe_url(req.url)}: {req.failure}"
+        ))
 
-        response = await page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-        await page.wait_for_timeout(9000)
+        async def record_http_error(response):
+            try:
+                request = response.request
+                item = {
+                    "status": response.status,
+                    "method": request.method,
+                    "url": safe_url(response.url),
+                    "resourceType": request.resource_type,
+                    "contentType": response.headers.get("content-type", ""),
+                }
+                # Record a short error body when available. Never record request headers/cookies.
+                if "text" in item["contentType"] or "json" in item["contentType"]:
+                    try:
+                        item["bodyPreview"] = (await response.text())[:1000]
+                    except Exception:
+                        pass
+                http_errors.append(item)
+            except Exception as exc:
+                http_errors.append({"captureError": str(exc)[:300]})
+
+        def on_response(response):
+            if response.status >= 400:
+                task = asyncio.create_task(record_http_error(response))
+                response_tasks.add(task)
+                task.add_done_callback(response_tasks.discard)
+
+        page.on("response", on_response)
+
+        navigation_response = await page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+        await page.wait_for_timeout(5000)
+
+        amount_locator = page.locator('input[name="amount"]')
+        received_locator = page.locator('input[name="currencyAmount"]')
+        amount_before = None
+        amount_after = None
+        received_value = None
+        fill_error = None
+
+        try:
+            await amount_locator.wait_for(state="visible", timeout=15000)
+            amount_before = await amount_locator.input_value()
+            await amount_locator.fill(AMOUNT_TO_SEND, timeout=10000)
+            # Blur the field so React/MUI form validation and recalculation handlers run.
+            await amount_locator.press("Tab")
+            amount_after = await amount_locator.input_value()
+            # Wait for the calculated AZN input to become non-empty or for the result timeout.
+            try:
+                await page.wait_for_function(
+                    """() => {
+                      const el = document.querySelector('input[name="currencyAmount"]');
+                      return !!el && (el.value || '').trim().length > 0;
+                    }""",
+                    timeout=25000,
+                )
+            except PlaywrightTimeoutError:
+                pass
+            await page.wait_for_timeout(2000)
+            received_value = await received_locator.input_value() if await received_locator.count() else None
+        except Exception as exc:
+            fill_error = f"{type(exc).__name__}: {exc}"[:1000]
+
+        # Allow asynchronous response-event handlers to finish.
+        if response_tasks:
+            await asyncio.gather(*list(response_tasks), return_exceptions=True)
 
         data = await page.evaluate(INSPECT_SCRIPT)
-        data["requestedUrl"] = safe_url(URL)
-        data["finalUrl"] = safe_url(page.url)
-        data["httpStatus"] = response.status if response else None
-        data["capturedAtUtc"] = datetime.now(timezone.utc).isoformat()
-        data["consoleErrors"] = console_errors[:30]
-        data["failedRequests"] = failed_requests[:30]
+        data.update({
+            "requestedUrl": safe_url(URL),
+            "finalUrl": safe_url(page.url),
+            "navigationHttpStatus": navigation_response.status if navigation_response else None,
+            "capturedAtUtc": datetime.now(timezone.utc).isoformat(),
+            "requestedAmountRub": AMOUNT_TO_SEND,
+            "amountBeforeFill": amount_before,
+            "amountAfterFill": amount_after,
+            "calculatedAmountAzn": received_value,
+            "fillError": fill_error,
+            "quoteDetected": bool(received_value and received_value.strip()),
+            "httpErrors": http_errors[:50],
+            "consoleErrors": console_errors[:40],
+            "failedRequests": failed_requests[:40],
+        })
 
         (OUTPUT_DIR / "diagnostics.json").write_text(
-            json.dumps(data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         await page.screenshot(path=str(OUTPUT_DIR / "multitransfer.png"), full_page=True)
+        await page.screenshot(path=str(OUTPUT_DIR / "multitransfer_viewport.png"), full_page=False)
         await browser.close()
 
-    print(f"HTTP status: {data['httpStatus']}")
-    print(f"Page title: {data['title']}")
-    print(f"Visible form fields: {len(data['fields'])}")
-    for field in data["fields"]:
-        print(
-            f"FIELD #{field['index']}: tag={field['tag']} attrs={field['attrs']} "
-            f"labels={field['labels']} value={field['value']!r}"
-        )
-        for parent in field["parentChain"][:3]:
-            print(f"  PARENT[{parent['level']}]: {parent['tag']} {parent['attrs']} text={parent['text']!r}")
-    print(f"Visible controls: {len(data['controls'])}")
-    for control in data["controls"]:
-        if control["text"]:
-            print(f"CONTROL #{control['index']}: {control['text']!r} attrs={control['attrs']}")
-    print("Saved output/diagnostics.json and output/multitransfer.png")
+    print(f"Navigation HTTP status: {data['navigationHttpStatus']}")
+    print(f"Amount set to RUB: {data['amountAfterFill']!r}")
+    print(f"Calculated AZN amount: {data['calculatedAmountAzn']!r}")
+    print(f"Quote detected: {data['quoteDetected']}")
+    print(f"HTTP error responses captured: {len(data['httpErrors'])}")
+    for error in data["httpErrors"]:
+        print(f"HTTP {error.get('status')} {error.get('method')} {error.get('url')}")
+    if data["fillError"]:
+        print(f"Amount input error: {data['fillError']}")
+    print("Saved output/diagnostics.json and screenshots in output/.")
 
 
 if __name__ == "__main__":
