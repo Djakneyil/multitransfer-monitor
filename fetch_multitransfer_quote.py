@@ -17,6 +17,9 @@ OUTPUT_PATH = Path("output/quote-diagnostics.json")
 PAYLOAD = {
     "countryCode": "AZE",
     "range": "ALL_PLUS_LIMITS",
+    # Payment system ID observed in the successful Chrome request
+    # for the selected "Все банки" card payout option.
+    "paymentSystemId": "83f4f9a2-a2f2-48af-b532-1c2e0adde516",
     "money": {
         "acceptedMoney": {
             "amount": 1000,
@@ -105,8 +108,9 @@ def main() -> int:
     report = {
         "capturedAtUtc": datetime.now(timezone.utc).isoformat(),
         "endpoint": API_URL,
-        "requestedAmountRub": "1000",
+        "requestedAmountRub": str(PAYLOAD["money"]["acceptedMoney"]["amount"]),
         "target": "to_card / Все банки",
+        "paymentSystemId": PAYLOAD["paymentSystemId"],
         "requestPayload": PAYLOAD,
         "requestHeadersSent": sorted(HEADERS.keys()),
         "httpStatus": None,
