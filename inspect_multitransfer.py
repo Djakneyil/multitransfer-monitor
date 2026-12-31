@@ -103,22 +103,62 @@ async def main() -> None:
         async def record_http_error(response):
             try:
                 request = response.request
+                headers = await request.all_headers()
+
+                payload_summary = {}
+
+                try:
+                    payload = request.post_data_json
+
+                    if isinstance(payload, dict):
+                        money = payload.get("money", {})
+                        accepted = money.get("acceptedMoney", {})
+                        withdraw = money.get("withdrawMoney", {})
+
+                        payload_summary = {
+                            "countryCode": payload.get("countryCode"),
+                            "range": payload.get("range"),
+                            "amount": accepted.get("amount"),
+                            "currencyFrom": accepted.get("currencyCode"),
+                            "currencyTo": withdraw.get("currencyCode")
+                        }
+                except Exception:
+                    pass
+
                 item = {
                     "status": response.status,
                     "method": request.method,
                     "url": safe_url(response.url),
                     "resourceType": request.resource_type,
-                    "contentType": response.headers.get("content-type", ""),
+                    "requestHeaderPresence": {
+                        "accept": bool(headers.get("accept")),
+                        "content_type": bool(headers.get("content-type")),
+                        "client_id": bool(headers.get("client-id")),
+                        "fhprequestid": bool(headers.get("fhprequestid")),
+                        "fhpsessionid": bool(headers.get("fhpsessionid")),
+                        "origin_ok": headers.get("origin") == "https://multitransfer.ru",
+                        "referer_ok": headers.get("referer", "").startswith(
+                            "https://multitransfer.ru/"
+                        ),
+                        "headless_user_agent": "HeadlessChrome" in
+                            headers.get("user-agent", "")
+                    },
+                    "requestPayloadSummary": payload_summary,
+                    "responseRequestId": response.headers.get("x-request-id"),
+                    "bodyPreview": ""
                 }
-                # Record a short error body when available. Never record request headers/cookies.
-                if "text" in item["contentType"] or "json" in item["contentType"]:
-                    try:
-                        item["bodyPreview"] = (await response.text())[:1000]
-                    except Exception:
-                        pass
+
+                try:
+                    item["bodyPreview"] = (await response.text())[:1000]
+                except Exception:
+                    pass
+
                 http_errors.append(item)
+
             except Exception as exc:
-                http_errors.append({"captureError": str(exc)[:300]})
+                http_errors.append({
+                    "captureError": str(exc)[:300]
+                })
 
         def on_response(response):
             if response.status >= 400:
